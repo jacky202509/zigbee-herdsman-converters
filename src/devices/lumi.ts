@@ -8,6 +8,7 @@ import type {ManuSpecificLumi} from "../lib/lumi";
 import * as lumi from "../lib/lumi";
 import * as m from "../lib/modernExtend";
 import * as reporting from "../lib/reporting";
+import * as globalStore from "../lib/store";
 import type {DefinitionWithExtend, KeyValueAny, ModernExtend, Tz, Zh} from "../lib/types";
 import * as utils from "../lib/utils";
 import {assertNumber, sleep} from "../lib/utils";
@@ -411,6 +412,7 @@ const {
     lumiLockRelay,
     lumiMultiClick,
     lumiPreventLeave,
+    lumiDimmerOnLevel,
     lumiExternalSensor,
     w600ExternalTempSensor,
     w600Heartbeat,
@@ -527,6 +529,77 @@ function fp310DetectionRange(): ModernExtend {
                     const endpoint = meta.device.getEndpoint(1);
                     await endpoint.read<"manuSpecificLumi", ManuSpecificLumi>("manuSpecificLumi", [0x019a], {manufacturerCode: manufacturerCode});
                 },
+            },
+        ],
+    };
+}
+
+// Two motors in one housing, each with its own position and limits.
+function dskdj11lmCovers(): ModernExtend {
+    const endpointNames = ["left", "right"];
+    const cover = m.windowCovering({controls: ["lift"], coverInverted: true, endpointNames});
+
+    // Home Assistant disables open at 100% and close at 0%, publish 50% until both limits are stored to keep both available.
+    const isCalibrating = (endpoint: Zh.Endpoint) => globalStore.getValue(endpoint, "calibrated_limits")?.size < 2;
+
+    // The motor does not report its position and state after a command, reads are often ignored while moving.
+    const poll = async (endpoint: Zh.Endpoint) => {
+        for (let i = 0; i < 8; i++) {
+            await sleep(500);
+            await endpoint.read("closuresWindowCovering", ["currentPositionLiftPercentage"]).catch(() => {});
+            await endpoint.read<"manuSpecificLumi", ManuSpecificLumi>("manuSpecificLumi", [0x0421], {manufacturerCode}).catch(() => {});
+        }
+    };
+
+    return {
+        ...cover,
+        exposes: [
+            ...cover.exposes,
+            ...endpointNames.map((endpointName) =>
+                e
+                    .enum("limits_calibration", ea.SET, ["start", "end", "reset"])
+                    .withDescription("Calibrate the position limits: start = fully open, end = fully closed")
+                    .withEndpoint(endpointName),
+            ),
+        ],
+        fromZigbee: cover.fromZigbee.map((converter) => ({
+            ...converter,
+            convert: (model, msg, publish, options, meta) => {
+                const side = utils.getEndpointName(msg, model, meta);
+                if (!side) return;
+                if (isCalibrating(msg.endpoint)) return {[`position_${side}`]: 50, [`state_${side}`]: "STOP"};
+                return converter.convert(model, msg, publish, options, meta);
+            },
+        })),
+        toZigbee: [...cover.toZigbee, lumi.toZigbee.lumi_curtain_limits_calibration].map(
+            (converter: Tz.Converter): Tz.Converter => ({
+                ...converter,
+                endpoints: endpointNames,
+                convertSet: async (entity, key, value, meta) => {
+                    utils.assertEndpoint(entity);
+                    const action = typeof value === "string" ? value.toLowerCase() : value;
+                    const result = await converter.convertSet(entity, key, action, meta);
+
+                    if (key === "limits_calibration") {
+                        const limits = action === "reset" ? [] : [...globalStore.getValue(entity, "calibrated_limits", []), action];
+                        globalStore.putValue(entity, "calibrated_limits", new Set(limits));
+                        // Saving the open limit reverses the motor, which makes it overshoot the limits.
+                        await entity.write("closuresWindowCovering", {windowCoveringMode: 0});
+                    } else if (action !== "stop") {
+                        void poll(entity);
+                    }
+
+                    if (isCalibrating(entity)) return {state: {position: 50, state: "STOP"}};
+                    if (action === "open" || action === "start") return {state: {position: 100, state: "OPEN"}};
+                    if (action === "close" || action === "end") return {state: {position: 0, state: "CLOSE"}};
+                    return result;
+                },
+            }),
+        ),
+        configure: [
+            ...cover.configure,
+            async (device) => {
+                for (const ID of [2, 3]) await device.getEndpoint(ID).write("closuresWindowCovering", {windowCoveringMode: 0});
             },
         ],
     };
@@ -2091,7 +2164,7 @@ export const definitions: DefinitionWithExtend[] = [
         meta: {battery: {voltageToPercentage: {min: 2850, max: 3000}}},
         fromZigbee: [lumi.fromZigbee.lumi_basic, lumi.fromZigbee.lumi_temperature, fz.humidity],
         toZigbee: [],
-        exposes: [e.battery(), e.temperature(), e.humidity(), e.battery_voltage()],
+        exposes: [e.battery(), e.temperature(), e.humidity(), e.battery_voltage(), e.power_outage_count(false)],
         extend: [m.quirkCheckinInterval("1_HOUR")],
     },
     {
@@ -2102,7 +2175,7 @@ export const definitions: DefinitionWithExtend[] = [
         meta: {battery: {voltageToPercentage: {min: 2850, max: 3000}}},
         fromZigbee: [lumi.fromZigbee.lumi_basic, lumi.fromZigbee.lumi_temperature, fz.humidity, fz.pressure],
         toZigbee: [],
-        exposes: [e.battery(), e.temperature(), e.humidity(), e.pressure(), e.battery_voltage()],
+        exposes: [e.battery(), e.temperature(), e.humidity(), e.pressure(), e.battery_voltage(), e.power_outage_count(false)],
         extend: [m.quirkCheckinInterval("1_HOUR"), m.forcePowerSource({powerSource: "Battery"})],
     },
     {
@@ -2116,7 +2189,8 @@ export const definitions: DefinitionWithExtend[] = [
             {vendor: "Yandex", model: "YNDX-00523"},
         ],
         fromZigbee: [lumi.fromZigbee.lumi_specific],
-        exposes: [e.device_temperature(), e.power_outage_count(false)],
+        exposes: [e.battery(), e.battery_voltage(), e.device_temperature(), e.power_outage_count(false)],
+        meta: {battery: {voltageToPercentage: "3V_2100"}},
         extend: [
             lumi.modernExtend.addManuSpecificLumiCluster(),
             m.temperature(),
@@ -2125,14 +2199,6 @@ export const definitions: DefinitionWithExtend[] = [
                 reporting: {min: "10_SECONDS", max: "1_HOUR", change: 5},
                 // Use the more precise scaledValue when the device reports it
                 fzConvert: lumi.fromZigbee.lumi_pressure.convert,
-            }),
-            m.battery({
-                voltage: true,
-                voltageReporting: true,
-                // Device doesn't support batteryPercentageRemaining, percentage is calculated from voltage
-                // https://github.com/Koenkk/zigbee-herdsman-converters/issues/13759
-                percentageReporting: false,
-                voltageToPercentage: {min: 2850, max: 3000},
             }),
             m.quirkCheckinInterval("1_HOUR"),
             lumiZigbeeOTA(),
@@ -2668,6 +2734,7 @@ export const definitions: DefinitionWithExtend[] = [
             e.power(),
             e.energy(),
             e.power_outage_memory(),
+            e.power_outage_count(false),
             e.voltage(),
             e.current(),
             e.device_temperature().withDescription("Device temperature (polled every 30 min)"),
@@ -3258,6 +3325,34 @@ export const definitions: DefinitionWithExtend[] = [
         ],
     },
     {
+        zigbeeModel: ["lumi.curtain.acn010"],
+        model: "DSKDJ11LM",
+        vendor: "Aqara",
+        description: "Curtain motor C4",
+        extend: [
+            lumi.modernExtend.addManuSpecificLumiCluster(),
+            m.deviceEndpoints({endpoints: {left: 2, right: 3}}),
+            dskdj11lmCovers(),
+            lumiCurtainStatus({name: "motor_state", endpointName: "left"}),
+            lumiCurtainStatus({name: "motor_state", endpointName: "right"}),
+            lumiCurtainManualOpenClose(),
+            lumiCurtainSpeed(),
+            lumiCurtainCalibrated({endpointName: ["left", "right"]}),
+            m.enumLookup<"manuSpecificLumi", ManuSpecificLumi>({
+                name: "swap_sides",
+                lookup: {swap: 1},
+                cluster: "manuSpecificLumi",
+                attribute: {ID: 0x0443, type: 0x20},
+                description: "Swap the left and right curtain, the limits are not swapped so both sides have to be calibrated again",
+                access: "SET",
+                entityCategory: "config",
+                zigbeeCommandOptions: {manufacturerCode},
+                // Every write of 1 swaps the sides, the value read back does not indicate the current assignment.
+                fzConvert: () => {},
+            }),
+        ],
+    },
+    {
         zigbeeModel: ["lumi.curtain.acn018"],
         model: "C200",
         vendor: "Aqara",
@@ -3734,7 +3829,7 @@ export const definitions: DefinitionWithExtend[] = [
         fromZigbee: [fz.battery, lumi.fromZigbee.lumi_specific],
         meta: {battery: {voltageToPercentage: {min: 2850, max: 3000}}},
         extend: [lumi.modernExtend.addManuSpecificLumiCluster(), m.quirkCheckinInterval("1_HOUR"), m.illuminance()],
-        exposes: [e.battery(), e.battery_voltage()],
+        exposes: [e.battery(), e.battery_voltage(), e.power_outage_count(false)],
     },
     {
         zigbeeModel: ["lumi.light.acn128"],
@@ -3764,6 +3859,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0515, type: 0x20},
                 description: "Minimum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
             m.numeric({
@@ -3774,6 +3870,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0516, type: 0x20},
                 description: "Maximum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
         ],
@@ -3907,6 +4004,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0515, type: 0x20},
                 description: "Minimum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
             m.numeric({
@@ -3917,6 +4015,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0516, type: 0x20},
                 description: "Maximum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
         ],
@@ -3949,6 +4048,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0515, type: 0x20},
                 description: "Minimum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
             m.numeric({
@@ -3959,6 +4059,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0516, type: 0x20},
                 description: "Maximum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
         ],
@@ -4288,7 +4389,7 @@ export const definitions: DefinitionWithExtend[] = [
         description: "TVOC air quality monitor",
         fromZigbee: [fz.battery, lumi.fromZigbee.lumi_specific],
         meta: {battery: {voltageToPercentage: {min: 2850, max: 3000}}},
-        exposes: [e.device_temperature(), e.battery(), e.battery_voltage()],
+        exposes: [e.device_temperature(), e.battery(), e.battery_voltage(), e.power_outage_count(false)],
         extend: [
             lumi.modernExtend.addManuSpecificLumiCluster(),
             m.quirkCheckinInterval("1_HOUR"),
@@ -5786,7 +5887,8 @@ export const definitions: DefinitionWithExtend[] = [
             m.electricityMeter({voltage: false, current: {divisor: 1, multiplier: 1}, configureReporting: false}),
             lumiLedIndicator(),
             lumiFlipIndicatorLight(),
-            lumiAction({endpointNames: ["up", "down"], actionLookup: {hold: 0, single: 1, double: 2, release: 255}}),
+            lumiAction({endpointNames: ["up"], actionLookup: {single: 1}}),
+            lumiAction({endpointNames: ["down"], actionLookup: {hold: 0, single: 1, double: 2, release: 255}}),
             lumiOnOff({powerOutageMemory: "enum", endpointNames: ["up"]}),
             lumiOperationMode({description: "Decoupled mode for switch", endpointName: "up"}),
             lumiLockRelay({description: "Lock switch", endpointName: "up"}),
@@ -5960,13 +6062,15 @@ export const definitions: DefinitionWithExtend[] = [
             lumiLedIndicator(),
             lumiFlipIndicatorLight(),
             lumiPowerOnBehavior(),
+            // Before m.light(): its toZigbee converter adds the fade-in to `state`/`brightness` commands
+            lumiDimmerOnLevel(),
             m.light({
                 powerOnBehavior: false,
                 levelConfig: {
                     features: ["execute_if_off", "on_transition_time", "off_transition_time"],
                 },
             }),
-            lumiKnobRotation({withButtonState: true, pressedEndpoint: 72}),
+            lumiKnobRotation({withButtonState: true, pressedEndpoint: 72, withPressTurnWhileOff: true}),
             lumiOperationMode({description: "Decoupled mode for knob"}),
             lumiAction({actionLookup: {hold: 0, single: 1, double: 2, release: 255}}),
             lumiMultiClick(),
@@ -5986,6 +6090,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0234, type: 0x21},
                 description: "Rotation sensitivity",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
             m.enumLookup<"manuSpecificLumi", ManuSpecificLumi>({
@@ -5994,6 +6099,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x030a, type: 0x20},
                 description: "Dimming phase",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
             m.numeric<"manuSpecificLumi", ManuSpecificLumi>({
@@ -6004,6 +6110,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0515, type: 0x20},
                 description: "Minimum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
             m.numeric<"manuSpecificLumi", ManuSpecificLumi>({
@@ -6014,6 +6121,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x0516, type: 0x20},
                 description: "Maximum brightness level",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
         ],
@@ -6085,6 +6193,7 @@ export const definitions: DefinitionWithExtend[] = [
                 cluster: "manuSpecificLumi",
                 attribute: {ID: 0x030a, type: 0x20},
                 description: "Dimming phase",
+                entityCategory: "config",
                 zigbeeCommandOptions: {manufacturerCode},
             }),
             m.numeric<"manuSpecificLumi", ManuSpecificLumi>({
@@ -6210,6 +6319,8 @@ export const definitions: DefinitionWithExtend[] = [
                 .withUnit("°C")
                 .withCategory("config")
                 .withDescription("Maximum target temperature for the thermostat (default: 30°C)"),
+            exposes.options.calibration("local_temperature"),
+            exposes.options.precision("local_temperature"),
         ],
         configure: async (device, coordinatorEndpoint) => {
             const endpoint = device.getEndpoint(1);
@@ -6693,14 +6804,7 @@ export const definitions: DefinitionWithExtend[] = [
 
             // Configure reporting so presence (0x0142) and PIR detection (0x014d) update autonomously.
             await reporting.bind(endpoint, coordinatorEndpoint, ["manuSpecificLumi"]);
-            await endpoint.configureReporting<"manuSpecificLumi", ManuSpecificLumi>(
-                "manuSpecificLumi",
-                [
-                    {attribute: {ID: 0x0142, type: Zcl.DataType.UINT8}, minimumReportInterval: 0, maximumReportInterval: 3600, reportableChange: 1},
-                    {attribute: {ID: 0x014d, type: Zcl.DataType.UINT8}, minimumReportInterval: 0, maximumReportInterval: 3600, reportableChange: 1},
-                ],
-                {manufacturerCode: manufacturerCode},
-            );
+            await lumi.configureManuSpecificReporting(endpoint, [0x0142, 0x014d]);
         },
         extend: [
             lumi.modernExtend.addManuSpecificLumiCluster(),
@@ -6988,11 +7092,7 @@ export const definitions: DefinitionWithExtend[] = [
             // Configure reporting so presence (0x0142) updates autonomously. Without this the CN firmware can stop
             // sending 0x0142 after idle while temp/humidity keep reporting (same class of bug as PS-S04D / #12383).
             await reporting.bind(endpoint, coordinatorEndpoint, ["manuSpecificLumi"]);
-            await endpoint.configureReporting<"manuSpecificLumi", ManuSpecificLumi>(
-                "manuSpecificLumi",
-                [{attribute: {ID: 0x0142, type: Zcl.DataType.UINT8}, minimumReportInterval: 0, maximumReportInterval: 3600, reportableChange: 1}],
-                {manufacturerCode: manufacturerCode},
-            );
+            await lumi.configureManuSpecificReporting(endpoint, [0x0142]);
         },
         extend: [
             lumi.modernExtend.addManuSpecificLumiCluster(),
@@ -7213,6 +7313,7 @@ export const definitions: DefinitionWithExtend[] = [
             m.illuminance({endpointNames: ["2"], reporting: false}),
             ...lumi.lumiModernExtend.fp400Settings(),
             ...lumi.lumiModernExtend.fp400Room(),
+            ...lumi.lumiModernExtend.fp400SoftwareZones(),
             ...lumi.lumiModernExtend.fp400Areas(),
             ...lumi.lumiModernExtend.fp400NativeZones(),
             m.identify(),
